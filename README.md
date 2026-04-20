@@ -67,6 +67,52 @@ Invalid events are rejected to a Kafka **Dead Letter Queue** topic with the reje
 
 ---
 
+## Data Flow
+
+Every click event goes through the following steps:
+
+1. Producer generates a fake ecommerce event every second and sends it to Kafka
+2. Spark reads events from Kafka every 5 seconds as a micro-batch
+3. Raw events are written to `bronze_events` as-is — no transformations
+4. Events are validated — nulls, invalid timestamps, unknown event types are rejected
+5. Invalid events are sent to Dead Letter Queue with rejection reason attached
+6. Valid events are cleaned and written to `silver_events`
+7. Click and purchase counts are aggregated per product and upserted into `gold_product_summary`
+8. Airflow refreshes `gold_product_summary` every 10 minutes from `silver_events`
+
+---
+
+## Data Quality Checks
+
+The following checks are applied before writing to the Silver layer:
+
+- `user_id`, `product_id`, `event_type` must not be null
+- `event_timestamp` must not be null or zero
+- `event_type` must be one of: `page_view`, `add_to_cart`, `purchase`, `remove_from_cart`, `wishlist`
+
+Events that fail any of these checks are routed to the Dead Letter Queue with the rejection reason attached for later investigation and reprocessing.
+
+---
+
+## Design Decisions
+
+**Why Kafka?**
+Kafka acts as a buffer between the producer and Spark. If Spark goes down, events are not lost — they stay in Kafka until Spark comes back up. This decouples the producer from the consumer.
+
+**Why Medallion Architecture?**
+Raw data is always preserved in Bronze. This means if the Silver or Gold logic changes, we can reprocess from Bronze without losing any data. It also makes debugging easier — we can see exactly what came in vs what passed validation.
+
+**Why 5 second trigger in Spark?**
+Processing every 1 second would create too many small writes to PostgreSQL. 5 seconds batches events together, reducing database load while still keeping the pipeline near real-time.
+
+**Why Dead Letter Queue?**
+Instead of silently dropping bad events, they are sent to a separate Kafka topic with the rejection reason. This allows the team to investigate data quality issues and reprocess events after fixing the root cause.
+
+**Why Airflow?**
+Spark handles real-time aggregation but Airflow provides a scheduled refresh of the Gold layer every 10 minutes. This ensures the Gold layer is always up to date even if Spark misses some events.
+
+---
+
 ## Project Structure
 
 ```
